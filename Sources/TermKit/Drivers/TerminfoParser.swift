@@ -79,8 +79,10 @@ public class TerminfoParser {
         let magic = data.withUnsafeBytes { $0.load(fromByteOffset: offset, as: Int16.self) }
         offset += 2
         
-        // Check magic number (0x11a for compiled terminfo)
-        guard magic == 0x011a else { return nil }
+        // Check magic number: 0x11a for the legacy format with 16-bit numbers,
+        // 0x21e for the ncurses 6 format with 32-bit numbers.
+        guard magic == 0x011a || magic == 0x021e else { return nil }
+        let numberSize = magic == 0x021e ? 4 : 2
         
         let namesSize = Int(data.withUnsafeBytes { $0.load(fromByteOffset: offset, as: Int16.self) })
         offset += 2
@@ -97,13 +99,9 @@ public class TerminfoParser {
         let _ = Int(data.withUnsafeBytes { $0.load(fromByteOffset: offset, as: Int16.self) })
         offset += 2
         
-        // Skip terminal names
+        // Skip terminal names.  The booleans follow directly; only the number
+        // section is aligned to an even offset.
         offset += namesSize
-        
-        // Align to even boundary
-        if offset % 2 != 0 {
-            offset += 1
-        }
         
         // Read boolean capabilities
         var booleans: [Bool] = []
@@ -123,10 +121,15 @@ public class TerminfoParser {
         // Read numeric capabilities
         var numbers: [Int16] = []
         for _ in 0..<numCount {
-            if offset + 1 < data.count {
-                let value = data.withUnsafeBytes { $0.load(fromByteOffset: offset, as: Int16.self) }
-                numbers.append(value)
-                offset += 2
+            if offset + numberSize <= data.count {
+                let value: Int
+                if numberSize == 4 {
+                    value = Int(data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: Int32.self) })
+                } else {
+                    value = Int(data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: Int16.self) })
+                }
+                numbers.append(Int16(clamping: value))
+                offset += numberSize
             }
         }
         
@@ -145,7 +148,8 @@ public class TerminfoParser {
         var strings: [String?] = []
         
         for stringOffset in stringOffsets {
-            if stringOffset == -1 {
+            if stringOffset < 0 {
+                // -1 is absent, -2 is cancelled
                 strings.append(nil)
             } else {
                 let actualOffset = stringTableStart + Int(stringOffset)
@@ -243,18 +247,26 @@ public class TerminfoParser {
 }
 
 /**
- * Processes terminfo parametrized strings using a stack-based approach.
- * Handles the subset needed for color sequences (setaf/setab).
+ * Processes terminfo parametrized strings (the language `tparm` implements): parameters,
+ * `%i`, constants, arithmetic, comparisons, variables, printf-style output and
+ * `%? ... %t ... %e ... %;` conditionals.  Parameters are numbers.
  */
 class TerminfoParameterProcessor {
     private var stack: [Int] = []
     private var result: String = ""
     private var chars: [Character] = []
     private var index: Int = 0
+    private var parameters: [Int] = []
+    private var dynamicVariables: [Character: Int] = [:]
+    private static var staticVariables: [Character: Int] = [:]
     
     static func process(_ template: String, parameters: [Int]) -> String {
         let processor = TerminfoParameterProcessor()
         return processor.processString(template, parameters: parameters)
+    }
+    
+    private func pop() -> Int {
+        stack.popLast() ?? 0
     }
     
     private func processString(_ template: String, parameters: [Int]) -> String {
@@ -262,210 +274,158 @@ class TerminfoParameterProcessor {
         stack = []
         chars = Array(template)
         index = 0
+        self.parameters = parameters + Array(repeating: 0, count: max(0, 9 - parameters.count))
         
         while index < chars.count {
             let char = chars[index]
-            
-            if char == "%" && index + 1 < chars.count {
-                processPercentSequence(parameters: parameters)
+            index += 1
+            if char == "%" && index < chars.count {
+                processPercentSequence()
             } else {
                 result.append(char)
-                index += 1
             }
         }
-        
         return result
     }
     
-    private func processPercentSequence(parameters: [Int]) {
-        index += 1 // Skip %
-        guard index < chars.count else { return }
-        
+    /// Skips forward past the `%e` or `%;` that ends the current branch.  When `stopAtElse`
+    /// is false (the then-branch ran), skips to the `%;` that closes the conditional.
+    private func skipBranch(stopAtElse: Bool) {
+        var depth = 0
+        while index < chars.count - 1 {
+            if chars[index] != "%" {
+                index += 1
+                continue
+            }
+            let cmd = chars[index + 1]
+            index += 2
+            switch cmd {
+            case "?":
+                depth += 1
+            case ";":
+                if depth == 0 {
+                    return
+                }
+                depth -= 1
+            case "e":
+                if depth == 0 && stopAtElse {
+                    return
+                }
+            default:
+                break
+            }
+        }
+        index = chars.count
+    }
+    
+    private func processPercentSequence() {
         let cmd = chars[index]
+        index += 1
         
         switch cmd {
         case "%":
             result.append("%")
-            index += 1
-            
         case "p":
-            // %p1, %p2, etc. - push parameter onto stack
+            if index < chars.count, let n = chars[index].wholeNumberValue, n >= 1, n <= 9 {
+                stack.append(parameters[n - 1])
+            }
             index += 1
-            if index < chars.count, let paramNum = Int(String(chars[index])) {
-                if paramNum > 0 && paramNum <= parameters.count {
-                    stack.append(parameters[paramNum - 1])
+        case "i":
+            if parameters.count >= 2 {
+                parameters[0] += 1
+                parameters[1] += 1
+            }
+        case "P", "g":
+            if index < chars.count {
+                let name = chars[index]
+                index += 1
+                let isStatic = name.isUppercase
+                if cmd == "P" {
+                    let value = pop()
+                    if isStatic {
+                        TerminfoParameterProcessor.staticVariables[name] = value
+                    } else {
+                        dynamicVariables[name] = value
+                    }
+                } else {
+                    stack.append((isStatic ? TerminfoParameterProcessor.staticVariables[name] : dynamicVariables[name]) ?? 0)
                 }
             }
-            index += 1
-            
-        case "d":
-            // %d - pop integer from stack and output as decimal
-            if !stack.isEmpty {
-                result.append(String(stack.removeLast()))
+        case "'":
+            if index < chars.count, let scalar = chars[index].unicodeScalars.first {
+                stack.append(Int(scalar.value))
             }
-            index += 1
-            
-        case "c":
-            // %c - pop integer from stack and output as character
-            if !stack.isEmpty {
-                let value = stack.removeLast()
-                if value >= 0 && value <= 255 {
-                    result.append(Character(UnicodeScalar(value)!))
-                }
-            }
-            index += 1
-            
-        case "+", "-", "*", "/", "m":
-            // Arithmetic operations
-            if stack.count >= 2 {
-                let b = stack.removeLast()
-                let a = stack.removeLast()
-                switch cmd {
-                case "+": stack.append(a + b)
-                case "-": stack.append(a - b)
-                case "*": stack.append(a * b)
-                case "/": stack.append(b != 0 ? a / b : 0)
-                case "m": stack.append(b != 0 ? a % b : 0)
-                default: break
-                }
-            }
-            index += 1
-            
+            index += 2 // the character and the closing quote
         case "{":
-            // %{number} - push constant onto stack
-            index += 1
-            var numberStr = ""
+            var number = ""
             while index < chars.count && chars[index] != "}" {
-                numberStr.append(chars[index])
+                number.append(chars[index])
                 index += 1
             }
-            if index < chars.count, let number = Int(numberStr) {
-                stack.append(number)
+            index += 1
+            stack.append(Int(number) ?? 0)
+        case "l":
+            _ = pop()
+            stack.append(0)
+        case "+", "-", "*", "/", "m", "&", "|", "^", "=", ">", "<", "A", "O":
+            let b = pop()
+            let a = pop()
+            switch cmd {
+            case "+": stack.append(a + b)
+            case "-": stack.append(a - b)
+            case "*": stack.append(a * b)
+            case "/": stack.append(b != 0 ? a / b : 0)
+            case "m": stack.append(b != 0 ? a % b : 0)
+            case "&": stack.append(a & b)
+            case "|": stack.append(a | b)
+            case "^": stack.append(a ^ b)
+            case "=": stack.append(a == b ? 1 : 0)
+            case ">": stack.append(a > b ? 1 : 0)
+            case "<": stack.append(a < b ? 1 : 0)
+            case "A": stack.append(a != 0 && b != 0 ? 1 : 0)
+            default: stack.append(a != 0 || b != 0 ? 1 : 0)
             }
-            index += 1
-            
-        case "<", ">", "=":
-            // Comparison operations
-            if stack.count >= 2 {
-                let b = stack.removeLast()
-                let a = stack.removeLast()
-                let comparison: Bool
-                switch cmd {
-                case "<": comparison = a < b
-                case ">": comparison = a > b
-                case "=": comparison = a == b
-                default: comparison = false
-                }
-                stack.append(comparison ? 1 : 0)
+        case "!":
+            stack.append(pop() == 0 ? 1 : 0)
+        case "~":
+            stack.append(~pop())
+        case "c":
+            if let scalar = UnicodeScalar(pop()) {
+                result.append(Character(scalar))
             }
-            index += 1
-            
-        case "?":
-            // Start conditional
-            index += 1
-            processConditional(parameters: parameters)
-            
+        case "?", ";":
+            break
+        case "t":
+            if pop() == 0 {
+                skipBranch(stopAtElse: true)
+            }
+        case "e":
+            // Reached the end of a then-branch that ran
+            skipBranch(stopAtElse: false)
         default:
-            result.append("%")
-            result.append(cmd)
+            // printf-style output: %[[:]flags][width[.precision]][doxXs]
+            var spec = "%"
+            index -= 1
+            if chars[index] == ":" {
+                index += 1
+            }
+            while index < chars.count, "-+# 0123456789.".contains(chars[index]) {
+                spec.append(chars[index])
+                index += 1
+            }
+            guard index < chars.count else { return }
+            let conversion = chars[index]
             index += 1
-        }
-    }
-    
-    private func processConditional(parameters: [Int]) {
-        // Process the conditional expression %?condition%tTHEN%eELSE%;
-        let condition = stack.isEmpty ? 0 : stack.removeLast()
-        
-        // Parse the conditional structure manually
-        var depth = 0
-        var thenStart = -1
-        var thenEnd = -1
-        var elseStart = -1
-        var elseEnd = -1
-        var i = index
-        
-        // Find the structure: %?...%t...%e...%;
-        while i < chars.count - 1 {
-            if chars[i] == "%" {
-                let cmd = chars[i + 1]
-                switch cmd {
-                case "?":
-                    depth += 1
-                case "t":
-                    if depth == 0 && thenStart == -1 {
-                        thenStart = i + 2
-                    }
-                case "e":
-                    if depth == 0 && thenEnd == -1 {
-                        thenEnd = i
-                        elseStart = i + 2
-                    }
-                case ";":
-                    if depth == 0 {
-                        if elseStart != -1 && elseEnd == -1 {
-                            elseEnd = i
-                        } else if thenEnd == -1 {
-                            thenEnd = i
-                        }
-                        break
-                    } else {
-                        depth -= 1
-                    }
-                default:
-                    break
-                }
-                i += 2
-            } else {
-                i += 1
+            switch conversion {
+            case "d", "s":
+                result.append(String(format: spec + "ld", pop()))
+            case "o", "x", "X":
+                result.append(String(format: spec + "l" + String(conversion), pop()))
+            default:
+                result.append(spec)
+                result.append(conversion)
             }
         }
-        
-        // Execute the appropriate branch
-        if condition != 0 {
-            // Execute then part
-            if thenStart != -1 && thenEnd != -1 && thenEnd > thenStart {
-                let thenPart = String(chars[thenStart..<thenEnd])
-                let processor = TerminfoParameterProcessor()
-                processor.stack = stack
-                let thenResult = processor.processString(thenPart, parameters: parameters)
-                result.append(thenResult)
-                stack = processor.stack
-            }
-        } else if elseStart != -1 && elseEnd != -1 && elseEnd > elseStart {
-            // Execute else part
-            let elsePart = String(chars[elseStart..<elseEnd])
-            let processor = TerminfoParameterProcessor()
-            processor.stack = stack
-            let elseResult = processor.processString(elsePart, parameters: parameters)
-            result.append(elseResult)
-            stack = processor.stack
-        }
-        
-        // Skip to after the closing ;
-        index = i + 1
-    }
-    
-    private func findMatchingToken(_ token: String, from start: Int) -> Int {
-        var i = start
-        var depth = 0
-        
-        while i < chars.count - 1 {
-            if chars[i] == "%" {
-                let next = chars[i + 1]
-                if String(next) == token && depth == 0 {
-                    return i + 2
-                } else if next == "?" {
-                    depth += 1
-                } else if next == ";" {
-                    depth -= 1
-                }
-                i += 2
-            } else {
-                i += 1
-            }
-        }
-        
-        return chars.count
     }
 }
 
@@ -482,82 +442,84 @@ public class TerminfoCapability: TerminalCapability {
     }
     
     // Standard terminfo string capability indices
+    // Standard terminfo string capability indices, in the order of ncurses' term.h
+    // (Strings[n]); a compiled entry stores its string offsets in this order.
     public enum StringCap: Int {
         case bell = 1
-        case cr = 5
-        case csr = 6
-        case tbc = 7
-        case clear = 8
-        case el = 9
-        case ed = 10
-        case hpa = 11
-        case cmdch = 12
-        case cup = 13
-        case cud1 = 14
-        case home = 15
-        case civis = 16
-        case cub1 = 17
-        case cnorm = 18
-        case cuf1 = 19
-        case cuu1 = 20
-        case cvvis = 21
-        case dch1 = 22
-        case dl1 = 23
-        case dsl = 24
-        case hd = 25
-        case smacs = 26
-        case blink = 27
-        case bold = 28
-        case smcup = 29
-        case smdc = 30
-        case dim = 31
-        case smir = 32
-        case invis = 33
-        case prot = 34
-        case rev = 35
-        case smso = 36
-        case smul = 37
-        case ech = 38
-        case rmacs = 39
-        case sgr0 = 40
-        case rmcup = 41
-        case rmdc = 42
-        case rmir = 43
-        case rmso = 44
-        case rmul = 45
-        case flash = 46
-        case ff = 47
-        case fsl = 48
-        case is1 = 49
-        case is2 = 50
-        case is3 = 51
-        case if_ = 52
-        case ich1 = 53
-        case il1 = 54
-        case ip = 55
-        case kbs = 56
-        case ktbc = 57
-        case kclr = 58
-        case kctab = 59
-        case kdch1 = 60
-        case kdl1 = 61
-        case kcud1 = 62
-        case krmir = 63
-        case kel = 64
-        case ked = 65
-        case kf0 = 66
-        case kf1 = 67
-        case kf10 = 68
-        case kf2 = 69
-        case kf3 = 70
-        case kf4 = 71
-        case kf5 = 72
-        case kf6 = 73
-        case kf7 = 74
-        case kf8 = 75
-        case kf9 = 76
-        case khome = 77
-        case kich1 = 78
+        case cr = 2
+        case csr = 3
+        case tbc = 4
+        case clear = 5
+        case el = 6
+        case ed = 7
+        case hpa = 8
+        case cmdch = 9
+        case cup = 10
+        case cud1 = 11
+        case home = 12
+        case civis = 13
+        case cub1 = 14
+        case cnorm = 16
+        case cuf1 = 17
+        case cuu1 = 19
+        case cvvis = 20
+        case dch1 = 21
+        case dl1 = 22
+        case dsl = 23
+        case hd = 24
+        case smacs = 25
+        case blink = 26
+        case bold = 27
+        case smcup = 28
+        case smdc = 29
+        case dim = 30
+        case smir = 31
+        case invis = 32
+        case prot = 33
+        case rev = 34
+        case smso = 35
+        case smul = 36
+        case ech = 37
+        case rmacs = 38
+        case sgr0 = 39
+        case rmcup = 40
+        case rmdc = 41
+        case rmir = 42
+        case rmso = 43
+        case rmul = 44
+        case flash = 45
+        case ff = 46
+        case fsl = 47
+        case is1 = 48
+        case is2 = 49
+        case is3 = 50
+        case if_ = 51
+        case ich1 = 52
+        case il1 = 53
+        case ip = 54
+        case kbs = 55
+        case ktbc = 56
+        case kclr = 57
+        case kctab = 58
+        case kdch1 = 59
+        case kdl1 = 60
+        case kcud1 = 61
+        case krmir = 62
+        case kel = 63
+        case ked = 64
+        case kf0 = 65
+        case kf1 = 66
+        case kf10 = 67
+        case kf2 = 68
+        case kf3 = 69
+        case kf4 = 70
+        case kf5 = 71
+        case kf6 = 72
+        case kf7 = 73
+        case kf8 = 74
+        case kf9 = 75
+        case khome = 76
+        case kich1 = 77
         case kcub1 = 79
         case kll = 80
         case knp = 81
@@ -637,241 +599,223 @@ public class TerminfoCapability: TerminalCapability {
         case enacs = 155
         case smln = 156
         case rmln = 157
-        case kend = 158
-        case kbeg = 159
-        case kcan = 160
-        case kclo = 161
-        case kcmd = 162
-        case kcpy = 163
-        case kcrt = 164
-        case kext = 165
-        case kfnd = 166
-        case khlp = 167
-        case kmrk = 168
-        case kmsg = 169
-        case kmov = 170
-        case knxt = 171
-        case kopn = 172
-        case kopt = 173
-        case kprv = 174
-        case kprt = 175
-        case krdo = 176
-        case kref = 177
-        case krfr = 178
-        case krpl = 179
-        case krst = 180
-        case kres = 181
-        case ksav = 182
-        case kspd = 183
-        case kund = 184
-        case kBEG = 185
-        case kCAN = 186
-        case kCMD = 187
-        case kCPY = 188
-        case kCRT = 189
-        case kDC = 190
-        case kDL = 191
-        case kslt = 192
-        case kEND = 193
-        case kEOL = 194
-        case kEXT = 195
-        case kFND = 196
-        case kHLP = 197
-        case kHOM = 198
-        case kIC = 199
-        case kLFT = 200
-        case kMSG = 201
-        case kMOV = 202
-        case kNXT = 203
-        case kOPT = 204
-        case kPRV = 205
-        case kPRT = 206
-        case kRDO = 207
-        case kRPL = 208
-        case kRIT = 209
-        case kRES = 210
-        case kSAV = 211
-        case kSPD = 212
-        case kUND = 213
-        case rfi = 214
-        case kf11 = 215
-        case kf12 = 216
-        case kf13 = 217
-        case kf14 = 218
-        case kf15 = 219
-        case kf16 = 220
-        case kf17 = 221
-        case kf18 = 222
-        case kf19 = 223
-        case kf20 = 224
-        case kf21 = 225
-        case kf22 = 226
-        case kf23 = 227
-        case kf24 = 228
-        case kf25 = 229
-        case kf26 = 230
-        case kf27 = 231
-        case kf28 = 232
-        case kf29 = 233
-        case kf30 = 234
-        case kf31 = 235
-        case kf32 = 236
-        case kf33 = 237
-        case kf34 = 238
-        case kf35 = 239
-        case kf36 = 240
-        case kf37 = 241
-        case kf38 = 242
-        case kf39 = 243
-        case kf40 = 244
-        case kf41 = 245
-        case kf42 = 246
-        case kf43 = 247
-        case kf44 = 248
-        case kf45 = 249
-        case kf46 = 250
-        case kf47 = 251
-        case kf48 = 252
-        case kf49 = 253
-        case kf50 = 254
-        case kf51 = 255
-        case kf52 = 256
-        case kf53 = 257
-        case kf54 = 258
-        case kf55 = 259
-        case kf56 = 260
-        case kf57 = 261
-        case kf58 = 262
-        case kf59 = 263
-        case kf60 = 264
-        case kf61 = 265
-        case kf62 = 266
-        case kf63 = 267
-        case el1 = 268
-        case mgc = 269
-        case smgl = 270
-        case smgr = 271
-        case fln = 272
-        case sclk = 273
-        case dclk = 274
-        case rmclk = 275
-        case cwin = 276
-        case wingo = 277
-        case hup = 278
-        case dial = 279
-        case qdial = 280
-        case tone = 281
-        case pulse = 282
-        case hook = 283
-        case pause = 284
-        case wait = 285
-        case u0 = 286
-        case u1 = 287
-        case u2 = 288
-        case u3 = 289
-        case u4 = 290
-        case u5 = 291
-        case u6 = 292
-        case u7 = 293
-        case u8 = 294
-        case u9 = 295
-        case op = 296
-        case oc = 297
-        case initc = 298
-        case initp = 299
-        case scp = 300
-        case setf = 301
-        case setb = 302
-        case cpi = 303
-        case lpi = 304
-        case chr = 305
-        case cvr = 306
-        case defc = 307
-        case swidm = 308
-        case sdrfq = 309
-        case sitm = 310
-        case slm = 311
-        case smicm = 312
-        case snlq = 313
-        case snrmq = 314
-        case sshm = 315
-        case ssubm = 316
-        case ssupm = 317
-        case sum = 318
-        case rwidm = 319
-        case ritm = 320
-        case rlm = 321
-        case rmicm = 322
-        case rshm = 323
-        case rsubm = 324
-        case rsupm = 325
-        case rum = 326
-        case mhpa = 327
-        case mcud1 = 328
-        case mcub1 = 329
-        case mcuf1 = 330
-        case mvpa = 331
-        case mcuu1 = 332
-        case porder = 333
-        case mcud = 334
-        case mcub = 335
-        case mcuf = 336
-        case mcuu = 337
-        case gtxyz = 338
-        case smgb = 339
-        case smgbp = 340
-        case smglp = 341
-        case smgrp = 342
-        case smgt = 343
-        case smgtp = 344
-        case sbim = 345
-        case scsd = 346
-        case rbim = 347
-        case rcsd = 348
-        case subcs = 349
-        case supcs = 350
-        case docr = 351
-        case zerom = 352
-        case csnm = 353
-        case kmous = 354
-        case minfo = 355
-        case reqmp = 356
-        case getm = 357
-        case setaf = 358  // Set ANSI foreground color
-        case setab = 359  // Set ANSI background color
-        case pfxl = 360
-        case devt = 361
-        case csin = 362
-        case s0ds = 363
-        case s1ds = 364
-        case s2ds = 365
-        case s3ds = 366
-        case smglr = 367
-        case smgtb = 368
-        case birep = 369
-        case binel = 370
-        case bicr = 371
-        case colornm = 372
-        case defbi = 373
-        case endbi = 374
-        case setcolor = 375
-        case mlhp = 376
-        case mlvp = 377
-        case mcol = 378
-        case mcs = 379
-        case mls = 380
-        case margb = 381
-        case margl = 382
-        case margr = 383
-        case margt = 384
-        case smgl2 = 385
-        case smgr2 = 386
-        case smgb2 = 387
-        case smgt2 = 388
-        case smgbp2 = 389
-        case smglp2 = 390
-        case smgrp2 = 391
-        case smgtp2 = 392
+        case kend = 164
+        case kbeg = 158
+        case kcan = 159
+        case kclo = 160
+        case kcmd = 161
+        case kcpy = 162
+        case kcrt = 163
+        case kext = 166
+        case kfnd = 167
+        case khlp = 168
+        case kmrk = 169
+        case kmsg = 170
+        case kmov = 171
+        case knxt = 172
+        case kopn = 173
+        case kopt = 174
+        case kprv = 175
+        case kprt = 176
+        case krdo = 177
+        case kref = 178
+        case krfr = 179
+        case krpl = 180
+        case krst = 181
+        case kres = 182
+        case ksav = 183
+        case kspd = 184
+        case kund = 185
+        case kBEG = 186
+        case kCAN = 187
+        case kCMD = 188
+        case kCPY = 189
+        case kCRT = 190
+        case kDC = 191
+        case kDL = 192
+        case kslt = 193
+        case kEND = 194
+        case kEOL = 195
+        case kEXT = 196
+        case kFND = 197
+        case kHLP = 198
+        case kHOM = 199
+        case kIC = 200
+        case kLFT = 201
+        case kMSG = 202
+        case kMOV = 203
+        case kNXT = 204
+        case kOPT = 205
+        case kPRV = 206
+        case kPRT = 207
+        case kRDO = 208
+        case kRPL = 209
+        case kRIT = 210
+        case kRES = 211
+        case kSAV = 212
+        case kSPD = 213
+        case kUND = 214
+        case rfi = 215
+        case kf11 = 216
+        case kf12 = 217
+        case kf13 = 218
+        case kf14 = 219
+        case kf15 = 220
+        case kf16 = 221
+        case kf17 = 222
+        case kf18 = 223
+        case kf19 = 224
+        case kf20 = 225
+        case kf21 = 226
+        case kf22 = 227
+        case kf23 = 228
+        case kf24 = 229
+        case kf25 = 230
+        case kf26 = 231
+        case kf27 = 232
+        case kf28 = 233
+        case kf29 = 234
+        case kf30 = 235
+        case kf31 = 236
+        case kf32 = 237
+        case kf33 = 238
+        case kf34 = 239
+        case kf35 = 240
+        case kf36 = 241
+        case kf37 = 242
+        case kf38 = 243
+        case kf39 = 244
+        case kf40 = 245
+        case kf41 = 246
+        case kf42 = 247
+        case kf43 = 248
+        case kf44 = 249
+        case kf45 = 250
+        case kf46 = 251
+        case kf47 = 252
+        case kf48 = 253
+        case kf49 = 254
+        case kf50 = 255
+        case kf51 = 256
+        case kf52 = 257
+        case kf53 = 258
+        case kf54 = 259
+        case kf55 = 260
+        case kf56 = 261
+        case kf57 = 262
+        case kf58 = 263
+        case kf59 = 264
+        case kf60 = 265
+        case kf61 = 266
+        case kf62 = 267
+        case kf63 = 268
+        case el1 = 269
+        case mgc = 270
+        case smgl = 271
+        case smgr = 272
+        case fln = 273
+        case sclk = 274
+        case dclk = 275
+        case rmclk = 276
+        case cwin = 277
+        case wingo = 278
+        case hup = 279
+        case dial = 280
+        case qdial = 281
+        case tone = 282
+        case pulse = 283
+        case hook = 284
+        case pause = 285
+        case wait = 286
+        case u0 = 287
+        case u1 = 288
+        case u2 = 289
+        case u3 = 290
+        case u4 = 291
+        case u5 = 292
+        case u6 = 293
+        case u7 = 294
+        case u8 = 295
+        case u9 = 296
+        case op = 297
+        case oc = 298
+        case initc = 299
+        case initp = 300
+        case scp = 301
+        case setf = 302
+        case setb = 303
+        case cpi = 304
+        case lpi = 305
+        case chr = 306
+        case cvr = 307
+        case defc = 308
+        case swidm = 309
+        case sdrfq = 310
+        case sitm = 311
+        case slm = 312
+        case smicm = 313
+        case snlq = 314
+        case snrmq = 315
+        case sshm = 316
+        case ssubm = 317
+        case ssupm = 318
+        case sum = 319
+        case rwidm = 320
+        case ritm = 321
+        case rlm = 322
+        case rmicm = 323
+        case rshm = 324
+        case rsubm = 325
+        case rsupm = 326
+        case rum = 327
+        case mhpa = 328
+        case mcud1 = 329
+        case mcub1 = 330
+        case mcuf1 = 331
+        case mvpa = 332
+        case mcuu1 = 333
+        case porder = 334
+        case mcud = 335
+        case mcub = 336
+        case mcuf = 337
+        case mcuu = 338
+        case smgb = 340
+        case smgbp = 341
+        case smglp = 342
+        case smgrp = 343
+        case smgt = 344
+        case smgtp = 345
+        case sbim = 346
+        case scsd = 347
+        case rbim = 348
+        case rcsd = 349
+        case subcs = 350
+        case supcs = 351
+        case docr = 352
+        case zerom = 353
+        case csnm = 354
+        case kmous = 355
+        case minfo = 356
+        case reqmp = 357
+        case getm = 358
+        case setaf = 359  // Set ANSI foreground color
+        case setab = 360  // Set ANSI background color
+        case pfxl = 361
+        case devt = 362
+        case csin = 363
+        case s0ds = 364
+        case s1ds = 365
+        case s2ds = 366
+        case s3ds = 367
+        case smglr = 368
+        case smgtb = 369
+        case birep = 370
+        case binel = 371
+        case bicr = 372
+        case colornm = 373
+        case defbi = 374
+        case endbi = 375
+        case setcolor = 376
     }
     
     public func getString(_ cap: StringCap) -> String {

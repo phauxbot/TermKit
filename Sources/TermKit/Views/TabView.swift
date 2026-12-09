@@ -1559,7 +1559,7 @@ open class TabView: View {
             setNeedsDisplay()
             return true
             
-        case (_, .controlM): // Enter key
+        case (_, .controlM), (_, .controlJ): // Enter key (drivers deliver Return as Control-J)
             isNavigatingTabs = false
             focusTabContent()
             setNeedsDisplay()

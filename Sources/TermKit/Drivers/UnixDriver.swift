@@ -194,18 +194,49 @@ class UnixDriver: ConsoleDriver {
     
     private func processInputData(_ data: Data) {
         inputBuffer.append(data)
+        inputGeneration &+= 1
         
         while !inputBuffer.isEmpty {
             if let event = parseInputEvent() {
-                DispatchQueue.main.async {
-                    switch event {
-                    case .key(let keyEvent):
-                        Application.processKeyEvent(event: keyEvent)
-                    case .mouse(let mouseEvent):
-                        Application.processMouseEvent(mouseEvent: mouseEvent)
-                    }
+                post(event)
+                for pending in pendingEvents {
+                    post(pending)
                 }
+                pendingEvents.removeAll()
             } else {
+                break
+            }
+        }
+        
+        // An escape key press arrives as a lone ESC, which is also how every escape
+        // sequence starts.  If the rest does not follow shortly, it was the escape key.
+        if inputBuffer.first == 0x1b {
+            let generation = inputGeneration
+            inputQueue.asyncAfter(deadline: .now() + escapeTimeout) { [weak self] in
+                guard let self, self.inputGeneration == generation, self.inputBuffer.first == 0x1b else {
+                    return
+                }
+                self.inputBuffer.removeFirst()
+                self.post(.key(KeyEvent(key: .esc)))
+                self.processInputData(Data())
+            }
+        }
+    }
+    
+    /// How long to wait for the rest of an escape sequence before treating ESC as the escape key.
+    public var escapeTimeout: DispatchTimeInterval = .milliseconds(50)
+    private var inputGeneration = 0
+    // Events to post after the one being parsed, like the click that follows a release
+    private var pendingEvents: [InputEvent] = []
+    
+    private func post(_ event: InputEvent) {
+        DispatchQueue.main.async {
+            switch event {
+            case .key(let keyEvent):
+                Application.processKeyEvent(event: keyEvent)
+            case .mouse(let mouseEvent):
+                Application.processMouseEvent(mouseEvent: mouseEvent)
+            case .ignored:
                 break
             }
         }
@@ -214,6 +245,8 @@ class UnixDriver: ConsoleDriver {
     enum InputEvent {
         case key(KeyEvent)
         case mouse(MouseEvent)
+        /// Input that was consumed but produces no event, like an unrecognized escape sequence.
+        case ignored
     }
     
     private func parseInputEvent() -> InputEvent? {
@@ -236,27 +269,60 @@ class UnixDriver: ConsoleDriver {
             inputBuffer.removeFirst()
             return .key(KeyEvent(key: .delete))
         }
-        // Regular character
-        inputBuffer.removeFirst()
-        let scalar = Unicode.Scalar(firstByte)
-        if let ch = Character(String(scalar)) as Character? {
+        // Regular character, which may take several bytes in UTF-8
+        let length: Int
+        switch firstByte {
+        case 0xc0...0xdf: length = 2
+        case 0xe0...0xef: length = 3
+        case 0xf0...0xf7: length = 4
+        default: length = 1
+        }
+        if inputBuffer.count < length {
+            return nil
+        }
+        let bytes = inputBuffer.prefix(length)
+        inputBuffer.removeFirst(length)
+        if length > 1, let text = String(data: bytes, encoding: .utf8), let ch = text.first {
             return .key(KeyEvent(key: .letter(ch)))
         }
-        
-        return nil
+        return .key(KeyEvent(key: .letter(Character(Unicode.Scalar(firstByte)))))
     }
     
     private func parseEscapeSequence() -> InputEvent? {
+        // A lone ESC waits for more input; processInputData turns it into
+        // the escape key if nothing follows.
         guard inputBuffer.count >= 2 else { return nil }
+        let start = inputBuffer.startIndex
+        let second = inputBuffer[start+1]
+        
+        // ESC ESC: the first one is the escape key
+        if second == 0x1b {
+            inputBuffer.removeFirst()
+            return .key(KeyEvent(key: .esc))
+        }
         
         // Check for mouse event
-        if inputBuffer.count >= 3 && inputBuffer[inputBuffer.startIndex+1] == 0x5b && inputBuffer[inputBuffer.startIndex+2] == 0x3c {
+        if inputBuffer.count >= 3 && second == 0x5b && inputBuffer[start+2] == 0x3c {
             return parseSGRMouseEvent()
         }
         
         // Check for special keys
         if let key = parseSpecialKey() {
             return .key(KeyEvent(key: key))
+        }
+        
+        // Any other control sequence (ESC [ params final): wait until it is complete,
+        // then drop it rather than typing its bytes as text.
+        if second == 0x5b {
+            if let final = inputBuffer[(start+2)...].firstIndex(where: { $0 >= 0x40 && $0 <= 0x7e }) {
+                inputBuffer.removeFirst(final - start + 1)
+                return .ignored
+            }
+            return nil
+        }
+        // ESC O x (SS3): wait for the third byte
+        if second == 0x4f && inputBuffer.count < 3 {
+            return nil
         }
         
         // Alt+key combination
@@ -282,8 +348,8 @@ class UnixDriver: ConsoleDriver {
         
         let sequenceData = inputBuffer[inputBuffer.startIndex+3..<endIndex]
         guard let sequence = String(data: sequenceData, encoding: .utf8) else {
-            inputBuffer.removeFirst(endIndex + 1)
-            return nil
+            inputBuffer.removeFirst(endIndex - inputBuffer.startIndex + 1)
+            return .ignored
         }
         
         let parts = sequence.split(separator: ";")
@@ -291,14 +357,23 @@ class UnixDriver: ConsoleDriver {
               let button = Int(parts[0]),
               let x = Int(parts[1]),
               let y = Int(parts[2]) else {
-            inputBuffer.removeFirst(endIndex + 1)
-            return nil
+            inputBuffer.removeFirst(endIndex - inputBuffer.startIndex + 1)
+            return .ignored
         }
         
         let isRelease = inputBuffer[endIndex] == 0x6d // 'm' for release
         inputBuffer.removeFirst(endIndex-inputBuffer.startIndex + 1)
         
         var flags = MouseFlags()
+        
+        // Wheel events (bit 6 set): 64 is up, 65 is down.  TermKit reports the wheel
+        // going up as button 4, like curses; it has no flag for the wheel going down.
+        if button & 64 != 0 {
+            if button & 3 == 0 && !isRelease {
+                return .mouse(MouseEvent(x: x - 1, y: y - 1, flags: .button4Pressed))
+            }
+            return .ignored
+        }
         
         // Check if this is a motion event (bit 5 set)
         if button & 32 != 0 {
@@ -322,11 +397,10 @@ class UnixDriver: ConsoleDriver {
             case 0:
                 if isRelease {
                     flags = .button1Released
-                    // Generate button1Clicked on release
-                    DispatchQueue.main.async {
-                        let clickEvent = MouseEvent(x: x - 1, y: y - 1, flags: .button1Clicked)
-                        Application.processMouseEvent(mouseEvent: clickEvent)
-                    }
+                    // Generate button1Clicked after the release.  It must be posted after
+                    // the release event: a menu acts on the click and closes, and a release
+                    // delivered after that would land on the view under the menu.
+                    pendingEvents.append(.mouse(MouseEvent(x: x - 1, y: y - 1, flags: .button1Clicked)))
                 } else {
                     flags = .button1Pressed
                 }
@@ -371,12 +445,6 @@ class UnixDriver: ConsoleDriver {
                 inputBuffer.removeFirst(sequence.count)
                 return key
             }
-        }
-        
-        // Just ESC key
-        if inputBuffer.count == 1 {
-            inputBuffer.removeFirst()
-            return .esc
         }
         
         return nil
@@ -494,7 +562,7 @@ class UnixDriver: ConsoleDriver {
             var lastAttr: Attribute?
             
             for row in 0..<size.height {
-                output += String(format: capabilities.cursorPosition, row + 1, 1)
+                output += cursorPositionSequence(row: row, col: 0)
                 
                 for col in 0..<size.width {
                     let cell = screenBuffer[row][col]
@@ -529,7 +597,7 @@ class UnixDriver: ConsoleDriver {
                 }
                 
                 if rowChanged {
-                    output += String(format: capabilities.cursorPosition, row + 1, 1)
+                    output += cursorPositionSequence(row: row, col: 0)
                     
                     for col in 0..<size.width {
                         let cell = screenBuffer[row][col]
@@ -550,7 +618,7 @@ class UnixDriver: ConsoleDriver {
         modifiedRows = Array(repeating: false, count: size.height)
         
         // Restore cursor position
-        output += String(format: capabilities.cursorPosition, cursorRow + 1, cursorCol + 1)
+        output += cursorPositionSequence(row: cursorRow, col: cursorCol)
         output += capabilities.showCursor
         
         print(output, terminator: "")
@@ -717,8 +785,18 @@ class UnixDriver: ConsoleDriver {
         return 16 + (36 * rIndex) + (6 * gIndex) + bIndex
     }
     
+    /// Returns the sequence that moves the cursor to the zero-based row and column.  The
+    /// capability is either a terminfo template (`\E[%i%p1%d;%p2%dH`) or a printf format.
+    private func cursorPositionSequence(row: Int, col: Int) -> String {
+        let template = capabilities.cursorPosition
+        if template.contains("%p") {
+            return TerminfoParser.processParametrizedString(template, parameters: [row, col])
+        }
+        return String(format: template, row + 1, col + 1)
+    }
+    
     public override func updateCursor() {
-        print(String(format: capabilities.cursorPosition, cursorRow + 1, cursorCol + 1), terminator: "")
+        print(cursorPositionSequence(row: cursorRow, col: cursorCol), terminator: "")
         fflush(stdout)
     }
     
