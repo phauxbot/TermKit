@@ -9,8 +9,10 @@
 import Foundation
 #if os(macOS)
 import Darwin.ncurses
-#else
+#elseif canImport(Glibc)
 import Glibc
+#elseif canImport(Musl)
+import Musl
 #endif
 import Logging
 
