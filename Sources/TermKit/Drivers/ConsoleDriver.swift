@@ -35,8 +35,33 @@ public enum Color: Hashable {
     case brightYellow
     case white
     
-    // Currently unused, but maybe in the future - and forces some codepaths to handle it
+    /// A 24-bit color.  Drivers that cannot show it use the closest color they support.
     case rgb(Int,Int,Int)
+
+    /// The 16 basic colors with the RGB values of the standard xterm palette.
+    static let basicPalette: [(Color, Int, Int, Int)] = [
+        (.black, 0, 0, 0), (.red, 205, 0, 0), (.green, 0, 205, 0), (.brown, 205, 205, 0),
+        (.blue, 0, 0, 238), (.magenta, 205, 0, 205), (.cyan, 0, 205, 205), (.gray, 229, 229, 229),
+        (.darkGray, 127, 127, 127), (.brightRed, 255, 0, 0), (.brightGreen, 0, 255, 0), (.brightYellow, 255, 255, 0),
+        (.brightBlue, 92, 92, 255), (.brightMagenta, 255, 0, 255), (.brightCyan, 0, 255, 255), (.white, 255, 255, 255)
+    ]
+
+    /// For an `.rgb` color, the closest of the 16 basic colors; other colors are returned unchanged.
+    public var nearestBasicColor: Color {
+        guard case .rgb(let r, let g, let b) = self else {
+            return self
+        }
+        var best = Color.black
+        var bestDistance = Int.max
+        for (color, cr, cg, cb) in Color.basicPalette {
+            let distance = (r - cr) * (r - cr) + (g - cg) * (g - cg) + (b - cb) * (b - cb)
+            if distance < bestDistance {
+                bestDistance = distance
+                best = color
+            }
+        }
+        return best
+    }
     
     public static func parse (_ name: String) -> Color? {
         switch name {
