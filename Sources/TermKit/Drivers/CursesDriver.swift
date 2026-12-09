@@ -90,6 +90,10 @@ class CursesDriver: ConsoleDriver {
         
         setlocale(LC_ALL, "")
         // Setup curses
+        // ncurses waits ESCDELAY (1s by default) after ESC for the rest of an escape
+        // sequence, which makes the escape key feel stuck; this driver already waits
+        // another 200ms for ESC+key below.  Respect a value the user set.
+        setenv("ESCDELAY", "25", 0)
         cursesWindow = initscr()
         raw ()
         noecho ()

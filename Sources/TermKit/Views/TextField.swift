@@ -341,7 +341,9 @@ open class TextField: View {
             adjust ()
             break
 
-        case .controlM where onSubmit != nil:
+        // Return arrives as Control-J (Key.returnKey) from the drivers, which
+        // translate CR to NL; accept Control-M as well.
+        case .controlJ where onSubmit != nil, .controlM where onSubmit != nil:
             onSubmit?(self)
             return true
 

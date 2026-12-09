@@ -100,5 +100,7 @@ open class Dialog: Window {
     func close ()
     {
         Application.requestStop()
+        // MessageBox and InputBox report a cancel through this
+        closedCallback?()
     }
 }
