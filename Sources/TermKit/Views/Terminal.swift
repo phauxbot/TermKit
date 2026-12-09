@@ -4,8 +4,6 @@
 //  Created by Miguel de Icaza on 3/27/21.
 //
 // TODO: add support for lowering from Unicode to plain output for old terminals on redraw
-// TODO: implement the updateDisplay like from the NSView/UIView versions of SwiftTerm,
-// so that the display is only updated every N ms, and not on every data read.
 //
 import Foundation
 import SwiftTerm
@@ -113,6 +111,7 @@ open class TerminalView: View, TerminalDelegate {
         terminal = Terminal (delegate: DummyDelegate(), options: terminalOptions)
         super.init ()
         canFocus = true
+        wantMousePositionReports = true
         terminal = Terminal(delegate: self, options: terminalOptions)
     }
     
@@ -126,39 +125,67 @@ open class TerminalView: View, TerminalDelegate {
         }
     }
     
-    /// Sends data to the terminal emulator for interpretation, this can be invoked from a background thread
+    /// Sends data to the terminal emulator for interpretation.  Call this on the main thread:
+    /// the view redraws from the terminal's buffer, and TermKit draws on the main thread.
     public func feed (text: String) {
         terminal.feed (text: text)
-        
-        // TODO: use a timer and regions, not this
-        setNeedsDisplay()
+        scheduleDisplay()
     }
     
-    /// Sends data to the terminal emulator for interpretation, this can be invoked from a background thread
+    /// Sends data to the terminal emulator for interpretation.  Call this on the main thread:
+    /// the view redraws from the terminal's buffer, and TermKit draws on the main thread.
     public func feed (byteArray: ArraySlice<UInt8>) {
         terminal.feed (buffer: byteArray)
-        // TODO: use a timer and regions, not this
-        setNeedsDisplay()
+        scheduleDisplay()
+    }
+
+    /// How long to wait after output arrives before redrawing, so a burst of output
+    /// redraws once rather than once per chunk.
+    public var displayInterval: DispatchTimeInterval = .milliseconds(16)
+    var displayScheduled = false
+
+    /// Redraws the view soon, coalescing the requests made while one is pending.
+    func scheduleDisplay () {
+        if displayScheduled {
+            return
+        }
+        displayScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + displayInterval) { [weak self] in
+            guard let self else { return }
+            self.displayScheduled = false
+            self.setNeedsDisplay()
+            Application.postProcessEvent()
+        }
     }
     
+    /// The 16 basic ANSI colors, in palette order.
+    static let basicColors: [TermKit.Color] = [
+        .black, .red, .green, .brown, .blue, .magenta, .cyan, .gray,
+        .darkGray, .brightRed, .brightGreen, .brightYellow, .brightBlue, .brightMagenta, .brightCyan, .white
+    ]
+
+    /// Returns the RGB value of an xterm 256-color palette entry in the range 16...255.
+    static func xterm256rgb (_ code: Int) -> (Int, Int, Int) {
+        if code >= 232 {
+            let level = 8 + (code - 232) * 10
+            return (level, level, level)
+        }
+        let index = code - 16
+        let levels = [0, 95, 135, 175, 215, 255]
+        return (levels [(index / 36) % 6], levels [(index / 6) % 6], levels [index % 6])
+    }
+
     func map (color: SwiftTerm.Attribute.Color, isBg: Bool) -> TermKit.Color {
         switch color {
-        
         case .ansi256(code: let code):
-            switch code {
-            case 0: return .black
-            case 1: return .red
-            case 2: return .green
-            case 3: return .brown
-            case 4: return .blue
-            case 5: return .magenta
-            case 6: return .cyan
-            case 7: return .gray
-            default:
-                return isBg ? .black : .gray
+            let index = Int (code)
+            if index < TerminalView.basicColors.count {
+                return TerminalView.basicColors [index]
             }
-        case .trueColor: // (red: let _, green: let _, blue: let _):
-            return isBg ? .black : .gray
+            let (r, g, b) = TerminalView.xterm256rgb(index)
+            return .rgb(r, g, b)
+        case .trueColor(red: let r, green: let g, blue: let b):
+            return .rgb(Int (r), Int (g), Int (b))
         case .defaultColor:
             return isBg ? .black : .gray
         case .defaultInvertedColor:
@@ -171,11 +198,25 @@ open class TerminalView: View, TerminalDelegate {
         terminalDelegate?.send(source: self, data: data)
     }
     
+    var attributeCache: [SwiftTerm.Attribute: TermKit.Attribute] = [:]
+
     open override func drawContent(in region: Rect, painter: Painter) {
         let driver = Application.driver
     
-        // Maps from a SwiftTerm attribute to the attribute we can use on the display
+        // Maps from a SwiftTerm attribute to the attribute we can use on the display.
+        // Results are cached: some drivers allocate a new color pair on every makeAttribute.
         func mapAttribute (attr: SwiftTerm.Attribute) -> TermKit.Attribute {
+            if let cached = attributeCache [attr] {
+                return cached
+            }
+            let result = makeAttribute (attr: attr)
+            if attributeCache.count >= 4096 {
+                attributeCache.removeAll()
+            }
+            attributeCache [attr] = result
+            return result
+        }
+        func makeAttribute (attr: SwiftTerm.Attribute) -> TermKit.Attribute {
             let bg = map (color: attr.bg, isBg: true)
             let fg = map (color: attr.fg, isBg: false)
             var flags: CellFlags = []
@@ -209,16 +250,25 @@ open class TerminalView: View, TerminalDelegate {
             guard let line = terminal.getLine(row: row) else {
                 continue
             }
-            for col in 0..<maxCol {
+            for col in 0..<min (maxCol, terminal.cols) {
                 let cell = line [col]
+                // The second cell of a wide character has width 0: the wide
+                // character drawn in the previous cell already covers it.
+                // Only paint it when the painter did not advance over it.
+                if cell.width == 0 && painter.pos.x > col {
+                    continue
+                }
                 if cell.attribute != lastAttr {
                     lastAttr = cell.attribute
                     painter.attribute = mapAttribute(attr: cell.attribute)
                 }
                 var ch = cell.getCharacter()
-                if ch == "\u{0}" {
+                if ch == "\u{0}" || cell.width == 0 {
                     ch = " "
                 }
+                // Keep the painter aligned with the terminal grid, even when
+                // TermKit and SwiftTerm disagree on a character's width.
+                painter.goto(col: col, row: row)
                 // TODO: map chars here for non UTF-8 Terminals
                 painter.add(ch: ch)
             }
@@ -366,6 +416,108 @@ open class TerminalView: View, TerminalDelegate {
         
         moveTo(col: x, row: y)
     }
+
+    /// Focuses this view, and brings the windows that contain it to the front, the
+    /// same way clicking on a window's title bar does.
+    func focusFromMouse () {
+        var child: View = self
+        while let parent = child.superview {
+            if child is Window {
+                parent.bringSubviewToFront(child)
+            }
+            child = parent
+        }
+        if !hasFocus {
+            superview?.setFocus(self)
+        }
+    }
+
+    // Set when a button press was forwarded to the application, so the
+    // click that some drivers synthesize after the release is not sent twice.
+    var forwardedPress = false
+
+    /// Converts a TermKit mouse event into an xterm button number (0, 1, 2 for the
+    /// left, middle and right buttons, 4 for the wheel), and whether it is a press.
+    static func mouseButton (_ flags: MouseFlags) -> (button: Int, pressed: Bool)? {
+        if flags.contains (.button1Pressed) { return (0, true) }
+        if flags.contains (.button2Pressed) { return (1, true) }
+        if flags.contains (.button3Pressed) { return (2, true) }
+        if flags.contains (.button4Pressed) { return (4, true) }
+        if flags.contains (.button1Released) { return (0, false) }
+        if flags.contains (.button2Released) { return (1, false) }
+        if flags.contains (.button3Released) { return (2, false) }
+        return nil
+    }
+
+    /// Sends the mouse event to the application running in the terminal, when it has
+    /// turned on mouse reporting.  Returns false if the application does not want it.
+    func forwardMouse (event: MouseEvent) -> Bool {
+        let mode = terminal.mouseMode
+        guard mode != .off else {
+            return false
+        }
+        let flags = event.flags
+        let x = max (0, min (event.pos.x, terminal.cols - 1))
+        let y = max (0, min (event.pos.y, terminal.rows - 1))
+        let shift = flags.contains (.buttonShift)
+        let meta = flags.contains (.buttonAlt)
+        let control = flags.contains (.buttonCtrl)
+
+        func encode (_ button: Int, release: Bool) -> Int {
+            terminal.encodeButton(button: button, release: release, shift: shift, meta: meta, control: control)
+        }
+
+        if flags.contains (.mousePosition) {
+            if let (button, _) = TerminalView.mouseButton(flags) {
+                if mode.sendButtonTracking() {
+                    terminal.sendMotion(buttonFlags: encode (button, release: false), x: x, y: y, pixelX: x, pixelY: y)
+                }
+            } else if mode.sendMotionEvent() {
+                // Motion with no button held: xterm reports it as button 3.
+                terminal.sendMotion(buttonFlags: 3, x: x, y: y, pixelX: x, pixelY: y)
+            }
+            return true
+        }
+        if flags.contains (.button1Clicked) || flags.contains (.button2Clicked) || flags.contains (.button3Clicked) {
+            // Drivers that already reported the press and release synthesize a click
+            // afterwards; curses reports a quick click only as a click.
+            if forwardedPress {
+                forwardedPress = false
+                return true
+            }
+            let button = flags.contains (.button1Clicked) ? 0 : flags.contains (.button2Clicked) ? 1 : 2
+            terminal.sendEvent(buttonFlags: encode (button, release: false), x: x, y: y)
+            if mode.sendButtonRelease() {
+                terminal.sendEvent(buttonFlags: encode (button, release: true), x: x, y: y)
+            }
+            return true
+        }
+        guard let (button, pressed) = TerminalView.mouseButton(flags) else {
+            return false
+        }
+        if pressed {
+            forwardedPress = button < 4
+            terminal.sendEvent(buttonFlags: encode (button, release: false), x: x, y: y)
+        } else if mode.sendButtonRelease() {
+            terminal.sendEvent(buttonFlags: encode (button, release: true), x: x, y: y)
+        }
+        return true
+    }
+
+    open override func mouseEvent(event: MouseEvent) -> Bool {
+        let flags = event.flags
+        let isButton = !flags.contains (.mousePosition) && (
+            flags.contains (.button1Pressed) || flags.contains (.button1Clicked) ||
+            flags.contains (.button2Pressed) || flags.contains (.button2Clicked) ||
+            flags.contains (.button3Pressed) || flags.contains (.button3Clicked))
+        if isButton {
+            focusFromMouse()
+        }
+        if forwardMouse(event: event) {
+            return true
+        }
+        return isButton
+    }
 }
 
 public class LocalProcessTerminalView: TerminalView, LocalProcessDelegate, TerminalViewDelegate {
@@ -400,7 +552,9 @@ public class LocalProcessTerminalView: TerminalView, LocalProcessDelegate, Termi
     {
         process = LocalProcess(delegate: DummyProcessDelegate())
         super.init ()
-        process = LocalProcess (delegate: self)
+        // Deliver the child's output on the main queue: feeding the terminal and
+        // drawing it must not race with TermKit's main-thread drawing.
+        process = LocalProcess (delegate: self, dispatchQueue: DispatchQueue.main)
         self.processDelegate = delegate
         self.terminalDelegate = self
     }
@@ -432,9 +586,6 @@ public class LocalProcessTerminalView: TerminalView, LocalProcessDelegate, Termi
     
     public func dataReceived(slice: ArraySlice<UInt8>) {
         feed (byteArray: slice)
-        //TODO use the proper system
-        setNeedsDisplay()
-        Application.postProcessEvent()
     }
     
     open override var frame: Rect {

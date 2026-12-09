@@ -514,8 +514,8 @@ class CursesDriver: ConsoleDriver {
         case .white:
             return (COLOR_WHITE, true)
         case .rgb(_, _, _):
-            print ("Unsupported .rgb(color)")
-            abort()
+            // Curses here only uses the 8 colors plus bold, so use the closest of those.
+            return mapColor (color.nearestBasicColor)
         }
     }
     

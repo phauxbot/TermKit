@@ -683,6 +683,9 @@ class UnixDriver: ConsoleDriver {
             if colorSupport == .ansi256 {
                 return rgbTo256ColorIndex(r: r, g: g, b: b)
             }
+            if colorSupport == .ansi16 {
+                return mapColorToIndex(color.nearestBasicColor)
+            }
             return nil
         }
     }
@@ -705,7 +708,8 @@ class UnixDriver: ConsoleDriver {
             } else if r > 247 {
                 return 231 // White from color cube
             } else {
-                return 232 + ((r - 8) * 23) / 239
+                // The ramp runs 8, 18, ... 238: pick the nearest step.
+                return 232 + min(23, (r - 8 + 5) / 10)
             }
         }
         

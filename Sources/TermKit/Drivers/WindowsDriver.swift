@@ -129,8 +129,8 @@ class WindowsDriver: ConsoleDriver {
         case .white:
             return base | FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY
         case .rgb(_, _, _):
-            // Fallback to white for RGB colors in 16-color mode
-            return base | FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY
+            // The console here has 16 colors: use the closest one.
+            return colorToWinColor(color.nearestBasicColor, foreground: foreground)
         }
     }
     
