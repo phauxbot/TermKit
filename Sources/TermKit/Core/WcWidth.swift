@@ -7,34 +7,37 @@
 
 import Foundation
 
-#if os(macOS)
+#if canImport(Darwin)
 import Darwin
 #else
+#if canImport(Glibc)
 import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 
-// Direct access to wcwidth using @_silgen_name
+// Direct access to wcwidth using @_silgen_name.  wchar_t is a 32-bit int on some
+// platforms (Linux x86_64, musl x86_64) and unsigned on others (Linux arm64), so
+// declare it with an Int32 parameter, which has the same calling convention.
 @_silgen_name("wcwidth")
-fileprivate func wcwidth_linux(_ c: wchar_t) -> Int32
+fileprivate func wcwidth_linux(_ c: Int32) -> Int32
 #endif
 
 /// Cross-platform wcwidth wrapper
 /// Returns the number of columns needed to display a character
-public func termKitWcWidth(_ char: wchar_t) -> Int32 {
-    #if os(macOS)
+public func termKitWcWidth(_ char: Int32) -> Int32 {
+    #if canImport(Darwin)
     return wcwidth(char)
     #else
     return wcwidth_linux(char)
     #endif
 }
 
-/// Cross-platform wcwidth wrapper for UInt32 (UnicodeScalar value)
-/// Only needed on macOS where wchar_t is Int32; on Linux wchar_t is UInt32
-#if os(macOS)
+/// Cross-platform wcwidth wrapper for UInt32 (UnicodeScalar value, or wchar_t on platforms
+/// where it is unsigned)
 public func termKitWcWidth(_ char: UInt32) -> Int32 {
-    let intValue = Int(char)
-    return termKitWcWidth(wchar_t(intValue))
+    return termKitWcWidth(Int32(bitPattern: char))
 }
-#endif
 
 /// Extension for Character to get display width
 extension Character {

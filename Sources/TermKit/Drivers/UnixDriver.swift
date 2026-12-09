@@ -8,8 +8,10 @@
 import Foundation
 #if canImport(Darwin)
 import Darwin
-#else
+#elseif canImport(Glibc)
 import Glibc
+#elseif canImport(Musl)
+import Musl
 #endif
 
 /**
@@ -143,10 +145,11 @@ class UnixDriver: ConsoleDriver {
     private func setupInput() {
         FileHandle.standardInput.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            if !data.isEmpty {
-                self?.inputQueue.async {
-                    self?.processInputData(data)
-                }
+            // Bind self to a constant: the closure below runs on another queue, and
+            // referring to the captured weak var there is an error in Swift 6 mode.
+            guard !data.isEmpty, let driver = self else { return }
+            driver.inputQueue.async {
+                driver.processInputData(data)
             }
         }
     }
