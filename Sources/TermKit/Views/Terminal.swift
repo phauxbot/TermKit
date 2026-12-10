@@ -463,13 +463,19 @@ open class TerminalView: View, TerminalDelegate {
         let meta = flags.contains (.buttonAlt)
         let control = flags.contains (.buttonCtrl)
 
+        // SwiftTerm 1.x keeps MouseMode's sendButtonTracking/sendButtonRelease
+        // internal (2.x made them public), so spell out what they mean here:
+        // the fork must build against both.
+        let sendsTracking = mode == .buttonEventTracking || mode == .anyEvent
+        let sendsRelease = mode != .off
+
         func encode (_ button: Int, release: Bool) -> Int {
             terminal.encodeButton(button: button, release: release, shift: shift, meta: meta, control: control)
         }
 
         if flags.contains (.mousePosition) {
             if let (button, _) = TerminalView.mouseButton(flags) {
-                if mode.sendButtonTracking() {
+                if sendsTracking {
                     terminal.sendMotion(buttonFlags: encode (button, release: false), x: x, y: y, pixelX: x, pixelY: y)
                 }
             } else if mode.sendMotionEvent() {
@@ -487,7 +493,7 @@ open class TerminalView: View, TerminalDelegate {
             }
             let button = flags.contains (.button1Clicked) ? 0 : flags.contains (.button2Clicked) ? 1 : 2
             terminal.sendEvent(buttonFlags: encode (button, release: false), x: x, y: y)
-            if mode.sendButtonRelease() {
+            if sendsRelease {
                 terminal.sendEvent(buttonFlags: encode (button, release: true), x: x, y: y)
             }
             return true
@@ -498,7 +504,7 @@ open class TerminalView: View, TerminalDelegate {
         if pressed {
             forwardedPress = button < 4
             terminal.sendEvent(buttonFlags: encode (button, release: false), x: x, y: y)
-        } else if mode.sendButtonRelease() {
+        } else if sendsRelease {
             terminal.sendEvent(buttonFlags: encode (button, release: true), x: x, y: y)
         }
         return true
